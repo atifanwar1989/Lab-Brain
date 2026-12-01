@@ -1,3 +1,12 @@
+# V96 — Ultrasound Module Retirement
+
+- Permanently removed the Ultrasound screen, navigation entry, client-side workflow, and Ultrasound API routes.
+- Legacy Ultrasound-only accounts are blocked from logging in; their user records are left untouched to avoid rewriting shared `app_state` data.
+- The dedicated Supabase cleanup SQL is supplied separately as `v96_supabase_ultrasound_cleanup.sql`. It drops only the four dedicated Ultrasound tables and is NOT run automatically.
+- `app_state`, `app_state_backups`, employee, finance, payroll, branch, reports, and other Lab-Brain records are preserved.
+- Existing financial Ultrasound revenue/expense categories and reporting calculations are intentionally retained because they are separate from the retired screen.
+- No database reset, automatic deletion, or destructive startup migration is included.
+
 ## V95 — Former Employee Status Persistence Fix
 
 - Employee disable/reactivation is persisted through the dedicated status endpoint and remains authoritative across refreshes, logouts, and server restarts.

@@ -2,8 +2,6 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const path = require('path');
-const archiver = require('archiver');
-const unzipper = require('unzipper');
 const { load, save, defaultData, getSecret, listBackups, getBackup, pool } = require('./store');
 
 const PORT = process.env.PORT || 4000;
@@ -38,7 +36,8 @@ function auth(req, res, next) {
     const user = DB && DB.users.find(u => u.id === claims.id || u.username === claims.username);
     if (!user) return res.status(401).json({ error: 'Account no longer exists' });
     if (user.active === false) return res.status(401).json({ error: 'This account is disabled. Please contact the administrator.' });
-    req.user = { id: user.id, username: user.username, role: user.role, ultrasoundRole: user.ultrasoundRole || null, name: user.name, locationId: user.locationId || null };
+    if (user.role === 'ultrasound') return res.status(403).json({ error: 'The Ultrasound module has been retired. Please contact the administrator.' });
+    req.user = { id: user.id, username: user.username, role: user.role, name: user.name, locationId: user.locationId || null };
     next();
   } catch (e) {
     return res.status(401).json({ error: 'Session expired, please log in again' });
@@ -59,24 +58,6 @@ function ready(req, res, next) {
   next();
 }
 app.use(ready);
-// Ultrasound-only accounts may use only identity and Ultrasound APIs. This is a
-// server-side restriction, not merely hidden navigation in the browser.
-app.use((req, res, next) => {
-  if (!req.path.startsWith('/api/') || req.path === '/api/login') return next();
-  const h = req.headers.authorization || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
-  if (!token || !SECRET || !DB) return next();
-  try {
-    const claims = jwt.verify(token, SECRET);
-    const u = (DB.users || []).find(x => x.id === claims.id || x.username === claims.username);
-    if (u && u.active !== false && u.role === 'ultrasound') {
-      if (req.path === '/api/me' || req.path === '/api/change-password' || req.path.startsWith('/api/ultrasound/')) return next();
-      return res.status(403).json({ error: 'This account is restricted to the Ultrasound department.' });
-    }
-  } catch (_) {}
-  next();
-});
-
 // Reviewer accounts are strictly read-only and branch-scoped at the API boundary.
 app.use((req,res,next)=>{
   if(!req.path.startsWith('/api/') || req.path==='/api/login') return next();
@@ -104,6 +85,7 @@ app.post('/api/login', (req, res) => {
     return res.status(401).json({ error: 'Wrong username or password' });
   }
   if (user.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact the administrator.' });
+  if (user.role === 'ultrasound') return res.status(403).json({ error: 'The Ultrasound module has been retired. Please contact the administrator.' });
   res.json({ token: sign(user), user: { id: user.id, name: user.name, username: user.username, role: user.role, locationId: user.locationId || null } });
 });
 
@@ -1543,325 +1525,8 @@ app.get('/api/handover-history', auth, (req, res) => {
   res.json({ rows });
 });
 
-// ---------------- Ultrasound workflow (isolated tables; does not rewrite app_state) ----------------
-let ultrasoundTablesReady = null;
-async function ensureUltrasoundTables() {
-  if (!ultrasoundTablesReady) ultrasoundTablesReady = (async () => {
-    await pool.query(`CREATE TABLE IF NOT EXISTS ultrasound_settings (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())`);
-    await pool.query(`CREATE TABLE IF NOT EXISTS ultrasound_cases (
-      id TEXT PRIMARY KEY, patient_name TEXT NOT NULL, lab_number TEXT NOT NULL,
-      sonographer_username TEXT NOT NULL, sonographer_name TEXT NOT NULL,
-      sonologist_username TEXT, status TEXT NOT NULL DEFAULT 'pending_review',
-      report_name TEXT NOT NULL, report_type TEXT NOT NULL, report_data BYTEA NOT NULL,
-      image_name TEXT NOT NULL, image_type TEXT NOT NULL, image_data BYTEA NOT NULL,
-      sonographer_note TEXT NOT NULL DEFAULT '', review_comments TEXT NOT NULL DEFAULT '',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      reviewed_at TIMESTAMPTZ, signed_by TEXT, signed_by_name TEXT
-    )`);
-    await pool.query(`CREATE TABLE IF NOT EXISTS ultrasound_case_attachments (
-      id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES ultrasound_cases(id) ON DELETE CASCADE,
-      file_name TEXT NOT NULL, file_type TEXT NOT NULL, file_data BYTEA NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )`);
-    await pool.query(`CREATE TABLE IF NOT EXISTS ultrasound_case_versions (
-      id BIGSERIAL PRIMARY KEY, case_id TEXT NOT NULL REFERENCES ultrasound_cases(id) ON DELETE CASCADE,
-      patient_name TEXT NOT NULL, lab_number TEXT NOT NULL, report_name TEXT NOT NULL,
-      report_type TEXT NOT NULL, report_data BYTEA NOT NULL, image_name TEXT NOT NULL,
-      image_type TEXT NOT NULL, image_data BYTEA NOT NULL, extra_images JSONB NOT NULL DEFAULT '[]'::jsonb,
-      changed_by TEXT NOT NULL, changed_at TIMESTAMPTZ NOT NULL DEFAULT now(), change_note TEXT NOT NULL DEFAULT ''
-    )`);
-  })().catch(e => { ultrasoundTablesReady = null; throw e; });
-  await ultrasoundTablesReady;
-}
-async function ultrasoundSettings() {
-  await ensureUltrasoundTables();
-  const r = await pool.query('SELECT value FROM ultrasound_settings WHERE key=$1', ['assignments']);
-  return r.rows[0]?.value || { sonographerUsername: '', sonologistUsername: '' };
-}
-async function ultrasoundAccess(req, res, next) {
-  try {
-    const a = await ultrasoundSettings();
-    const u = req.user.username;
-    if (req.user.role === 'admin') {
-      req.ultrasoundAssignments = a;
-      req.ultrasoundRole = 'admin';
-      return next();
-    }
-    if (req.user.role === 'ultrasound' && ['sonographer','sonologist'].includes(req.user.ultrasoundRole)) {
-      req.ultrasoundAssignments = { ...a, sonologistUsername: (DB.users || []).find(x => x.role === 'ultrasound' && x.ultrasoundRole === 'sonologist' && x.active !== false)?.username || a.sonologistUsername || '' };
-      req.ultrasoundRole = req.user.ultrasoundRole;
-      return next();
-    }
-    if (u === a.sonographerUsername || u === a.sonologistUsername) {
-      req.ultrasoundAssignments = a;
-      req.ultrasoundRole = u === a.sonologistUsername ? 'sonologist' : 'sonographer';
-      return next();
-    }
-    return res.status(403).json({ error: 'Ultrasound access has not been assigned to your account.' });
-  } catch (e) { console.error('Ultrasound access check failed:', e); return res.status(500).json({ error: 'Could not verify Ultrasound access.' }); }
-}
-function ultrasoundFileOk(file, allowed) {
-  if (!file || typeof file.data !== 'string' || !file.name) return false;
-  const type = String(file.type || 'application/octet-stream').toLowerCase();
-  const safeTypes = ['application/pdf','image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/vnd.ms-excel','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','text/plain'];
-  if (!(allowed || safeTypes).includes(type)) return false;
-  const raw = file.data.replace(/^data:[^,]*;base64,/, '');
-  return /^[A-Za-z0-9+/]*={0,2}$/.test(raw) && raw.length > 0 && raw.length <= 28 * 1024 * 1024;
-}
-function ultrasoundCaseRow(r) { return { id:r.id, patientName:r.patient_name, labNumber:r.lab_number, sonographerUsername:r.sonographer_username, sonographerName:r.sonographer_name, sonologistUsername:r.sonologist_username, status:r.status, reportName:r.report_name, imageName:r.image_name, sonographerNote:r.sonographer_note, reviewComments:r.review_comments, createdAt:r.created_at, updatedAt:r.updated_at, reviewedAt:r.reviewed_at, signedBy:r.signed_by_name }; }
-app.get('/api/ultrasound/access', auth, async (req,res) => {
-  try {
-    const a = await ultrasoundSettings();
-    const u = req.user.username;
-    const dedicatedRole = req.user.role === 'ultrasound' ? req.user.ultrasoundRole : null;
-    const legacyRole = u === a.sonologistUsername ? 'sonologist' : u === a.sonographerUsername ? 'sonographer' : null;
-    const role = req.user.role === 'admin' ? 'admin' : dedicatedRole || legacyRole;
-    res.json({ assigned: !!role, admin: req.user.role === 'admin', role });
-  } catch(e) { console.error(e); res.status(500).json({error:'Could not load Ultrasound access.'}); }
-});
-app.get('/api/ultrasound/settings', auth, ultrasoundAccess, async (req,res) => {
-  if (req.ultrasoundRole !== 'admin') return res.status(403).json({error:'Only Admin can manage Ultrasound accounts.'});
-  const a = await ultrasoundSettings();
-  const accounts = (DB.users || []).filter(u => u.role === 'ultrasound').map(u => ({id:u.id,name:u.name,username:u.username,ultrasoundRole:u.ultrasoundRole,active:u.active!==false}));
-  res.json({ assignments:a, accounts });
-});
-app.post('/api/ultrasound/users', auth, adminOnly, async (req,res) => {
-  const name = String(req.body?.name || '').trim();
-  const username = String(req.body?.username || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
-  const ultrasoundRole = String(req.body?.ultrasoundRole || '');
-  if (!name || !username || !password) return res.status(400).json({error:'Name, username and password are required.'});
-  if (!/^[a-z0-9._-]{3,40}$/.test(username)) return res.status(400).json({error:'Username must be 3–40 characters using letters, numbers, dots, underscores or hyphens.'});
-  if (password.length < 6) return res.status(400).json({error:'Password must be at least 6 characters.'});
-  if (!['sonographer','sonologist'].includes(ultrasoundRole)) return res.status(400).json({error:'Choose Sonographer or Sonologist.'});
-  if ((DB.users || []).some(u => String(u.username || '').toLowerCase() === username)) return res.status(400).json({error:'That username already exists.'});
-  if (ultrasoundRole === 'sonologist' && (DB.users || []).some(u => u.role === 'ultrasound' && u.ultrasoundRole === 'sonologist' && u.active !== false)) return res.status(400).json({error:'An active Sonologist account already exists. Disable it before creating another.'});
-  DB.users.push({id:'us_'+username,name,username,passwordHash:bcrypt.hashSync(password,10),role:'ultrasound',ultrasoundRole,locationId:null,active:true,statusHistory:[{active:true,effectiveDate:todayPakistan()}]});
-  try { await persist(); res.json({ok:true}); }
-  catch(e) { console.error('Ultrasound account creation failed:',e); res.status(500).json({error:'Could not save the Ultrasound account.'}); }
-});
-app.put('/api/ultrasound/users/:id', auth, adminOnly, async (req,res) => {
-  const u = (DB.users || []).find(x => x.id === req.params.id && x.role === 'ultrasound');
-  if (!u) return res.status(404).json({error:'Ultrasound account not found.'});
-  if (typeof req.body?.active !== 'boolean') return res.status(400).json({error:'Choose Enable or Disable.'});
-  u.active = req.body.active;
-  u.statusHistory = Array.isArray(u.statusHistory) ? u.statusHistory : [];
-  u.statusHistory.push({active:u.active,effectiveDate:todayPakistan()});
-  try { await persist(); res.json({ok:true}); }
-  catch(e) { console.error(e); res.status(500).json({error:'Could not update the Ultrasound account.'}); }
-});
-app.put('/api/ultrasound/settings', auth, ultrasoundAccess, async (req,res) => {
-  if (req.ultrasoundRole !== 'admin') return res.status(403).json({error:'Only Admin can manage Ultrasound settings.'});
-  const sonographerUsername=String(req.body?.sonographerUsername||'').trim();
-  const sonologistUsername=String(req.body?.sonologistUsername||'').trim();
-  if (!sonographerUsername || !sonologistUsername) return res.status(400).json({error:'Assign both a Sonographer and a Sonologist.'});
-  if (sonographerUsername===sonologistUsername) return res.status(400).json({error:'Sonographer and Sonologist must be different users.'});
-  for (const username of [sonographerUsername,sonologistUsername]) if (!(DB.users||[]).some(u => u.username===username && u.active!==false)) return res.status(400).json({error:'Please choose active user accounts only.'});
-  await ensureUltrasoundTables();
-  await pool.query(`INSERT INTO ultrasound_settings(key,value,updated_at) VALUES('assignments',$1::jsonb,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`, [JSON.stringify({sonographerUsername,sonologistUsername})]);
-  res.json({ok:true});
-});
-// Month-wise archive tools. Only a full Admin account can export/import/delete archived data.
-function ultrasoundMonthRange(month) {
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month || ''))) return null;
-  const [y,m] = month.split('-').map(Number);
-  const next = m === 12 ? `${y+1}-01` : `${y}-${String(m+1).padStart(2,'0')}`;
-  return { start: `${month}-01`, end: `${next}-01` };
-}
-function ultrasoundArchiveAllowed(req,res) {
-  if (req.user.role !== 'admin' || req.ultrasoundRole !== 'admin') { res.status(403).json({error:'Only the main Lab-Brain Admin can manage monthly archives.'}); return false; }
-  return true;
-}
-app.get('/api/ultrasound/archive/summary', auth, ultrasoundAccess, async (req,res) => {
-  if (!ultrasoundArchiveAllowed(req,res)) return;
-  await ensureUltrasoundTables();
-  const r = await pool.query(`SELECT to_char(created_at AT TIME ZONE 'Asia/Karachi','YYYY-MM') AS month, COUNT(*)::int AS cases, COALESCE(SUM(octet_length(report_data)+octet_length(image_data)),0)::bigint AS bytes FROM ultrasound_cases GROUP BY 1 ORDER BY 1 DESC`);
-  res.json({months:r.rows.map(x=>({month:x.month,cases:x.cases,bytes:Number(x.bytes)}))});
-});
-app.get('/api/ultrasound/archive/export', auth, ultrasoundAccess, async (req,res) => {
-  if (!ultrasoundArchiveAllowed(req,res)) return;
-  const month=String(req.query.month||''), range=ultrasoundMonthRange(month);
-  if(!range) return res.status(400).json({error:'Select a valid month in YYYY-MM format.'});
-  await ensureUltrasoundTables();
-  const q=await pool.query(`SELECT * FROM ultrasound_cases WHERE (created_at AT TIME ZONE 'Asia/Karachi') >= $1::date AND (created_at AT TIME ZONE 'Asia/Karachi') < $2::date ORDER BY created_at`,[range.start,range.end]);
-  const archive=archiver('zip',{zlib:{level:6}});
-  res.setHeader('Content-Type','application/zip');
-  res.setHeader('Content-Disposition',`attachment; filename="lab-brain-ultrasound-${month}.zip"`);
-  archive.on('error',err=>{console.error('Ultrasound archive export failed:',err);if(!res.headersSent)res.status(500);res.end();});
-  archive.pipe(res);
-  const cases=[];
-  for(let i=0;i<q.rows.length;i++){
-    const r=q.rows[i],folder=`cases/${String(i+1).padStart(5,'0')}`;
-    const reportPath=`${folder}/report${path.extname(r.report_name||'')||'.bin'}`;
-    const imagePath=`${folder}/image${path.extname(r.image_name||'')||'.bin'}`;
-    archive.append(Buffer.from(r.report_data),{name:reportPath});
-    archive.append(Buffer.from(r.image_data),{name:imagePath});
-    const extra=await pool.query('SELECT id,file_name,file_type,file_data FROM ultrasound_case_attachments WHERE case_id=$1 ORDER BY created_at,id',[r.id]);
-    const extraImages=extra.rows.map((x,j)=>{const p=`${folder}/image-${j+2}${path.extname(x.file_name||'')||'.bin'}`;archive.append(Buffer.from(x.file_data),{name:p});return {id:x.id,name:x.file_name,type:x.file_type,path:p};});
-    cases.push({id:r.id,patient_name:r.patient_name,lab_number:r.lab_number,sonographer_username:r.sonographer_username,sonographer_name:r.sonographer_name,sonologist_username:r.sonologist_username,status:r.status,report_name:r.report_name,report_type:r.report_type,report_path:reportPath,image_name:r.image_name,image_type:r.image_type,image_path:imagePath,extra_images:extraImages,sonographer_note:r.sonographer_note,review_comments:r.review_comments,created_at:r.created_at,updated_at:r.updated_at,reviewed_at:r.reviewed_at,signed_by:r.signed_by,signed_by_name:r.signed_by_name});
-  }
-  archive.append(JSON.stringify({format:'lab-brain-ultrasound-archive',version:1,month,exportedAt:new Date().toISOString(),caseCount:cases.length,cases},null,2),{name:'manifest.json'});
-  archive.finalize();
-});
-app.post('/api/ultrasound/archive/import', express.raw({type:'application/zip',limit:'250mb'}), auth, ultrasoundAccess, async (req,res) => {
-  if (!ultrasoundArchiveAllowed(req,res)) return;
-  const archiveBuffer=Buffer.isBuffer(req.body)?req.body:null;
-  if(!archiveBuffer || !archiveBuffer.length) return res.status(400).json({error:'Choose a valid Ultrasound archive ZIP file.'});
-  try {
-    await ensureUltrasoundTables();
-    const zip=await unzipper.Open.buffer(archiveBuffer);
-    const byName=new Map(zip.files.filter(f=>f.type==='File').map(f=>[f.path,f]));
-    const mf=byName.get('manifest.json'); if(!mf) return res.status(400).json({error:'Archive is missing manifest.json.'});
-    const manifest=JSON.parse((await mf.buffer()).toString('utf8'));
-    if(manifest.format!=='lab-brain-ultrasound-archive'||manifest.version!==1||!Array.isArray(manifest.cases)||!ultrasoundMonthRange(manifest.month)) return res.status(400).json({error:'This is not a supported Lab-Brain Ultrasound archive.'});
-    if(manifest.cases.length>10000) return res.status(400).json({error:'Archive contains too many cases.'});
-    const client=await pool.connect(); let imported=0,skipped=0;
-    try {
-      await client.query('BEGIN');
-      for(const c of manifest.cases){
-        if(!c.id||!c.patient_name||!c.lab_number||!c.report_path||!c.image_path||c.report_path.includes('..')||c.image_path.includes('..')) throw new Error('Archive manifest contains invalid case data.');
-        const rf=byName.get(c.report_path), imf=byName.get(c.image_path); if(!rf||!imf) throw new Error(`Archive files are missing for case ${c.lab_number}.`);
-        const exists=await client.query('SELECT 1 FROM ultrasound_cases WHERE id=$1',[String(c.id)]);
-        if(exists.rowCount){skipped++;continue;}
-        await client.query(`INSERT INTO ultrasound_cases(id,patient_name,lab_number,sonographer_username,sonographer_name,sonologist_username,status,report_name,report_type,report_data,image_name,image_type,image_data,sonographer_note,review_comments,created_at,updated_at,reviewed_at,signed_by,signed_by_name)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,[String(c.id),String(c.patient_name),String(c.lab_number),String(c.sonographer_username||'archived'),String(c.sonographer_name||'Archived user'),c.sonologist_username||null,['pending_review','changes_requested','reviewed','withdrawn'].includes(c.status)?c.status:'pending_review',String(c.report_name||'report.pdf'),String(c.report_type||'application/pdf'),await rf.buffer(),String(c.image_name||'image.bin'),String(c.image_type||'application/octet-stream'),await imf.buffer(),String(c.sonographer_note||''),String(c.review_comments||''),c.created_at||new Date().toISOString(),c.updated_at||c.created_at||new Date().toISOString(),c.reviewed_at||null,c.signed_by||null,c.signed_by_name||null]);
-        for(const x of (Array.isArray(c.extra_images)?c.extra_images:[])){
-          if(!x.path||x.path.includes('..')) throw new Error('Archive manifest contains an invalid additional image path.');
-          const xf=byName.get(x.path); if(!xf) throw new Error(`An additional image is missing for case ${c.lab_number}.`);
-          await client.query('INSERT INTO ultrasound_case_attachments(id,case_id,file_name,file_type,file_data) VALUES($1,$2,$3,$4,$5)',[String(x.id||('usa_'+crypto.randomUUID())),String(c.id),String(x.name||'image.bin'),String(x.type||'application/octet-stream'),await xf.buffer()]);
-        }
-        imported++;
-      }
-      await client.query('COMMIT');
-    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    res.json({ok:true,month:manifest.month,imported,skipped,message:`Imported ${imported} case(s); skipped ${skipped} existing case(s).`});
-  } catch(e) { console.error('Ultrasound archive import failed:',e); res.status(400).json({error:e.message||'Could not import this archive.'}); }
-});
-app.post('/api/ultrasound/archive/delete', auth, ultrasoundAccess, async (req,res) => {
-  if (!ultrasoundArchiveAllowed(req,res)) return;
-  const month=String(req.body?.month||''), range=ultrasoundMonthRange(month);
-  if(!range) return res.status(400).json({error:'Select a valid month in YYYY-MM format.'});
-  if(req.body?.confirmMonth!==month || req.body?.backupConfirmed!==true) return res.status(400).json({error:'Confirm the exact month and verify that the ZIP backup is safely saved before deleting.'});
-  await ensureUltrasoundTables();
-  const r=await pool.query(`DELETE FROM ultrasound_cases WHERE (created_at AT TIME ZONE 'Asia/Karachi') >= $1::date AND (created_at AT TIME ZONE 'Asia/Karachi') < $2::date RETURNING id`,[range.start,range.end]);
-  res.json({ok:true,month,deleted:r.rowCount,message:`Deleted ${r.rowCount} Ultrasound case(s) from ${month}.`});
-});
+// V96: Ultrasound workflow and its API have been retired.
 
-app.get('/api/ultrasound/cases', auth, ultrasoundAccess, async (req,res) => {
-  await ensureUltrasoundTables();
-  let q, args=[];
-  if (req.ultrasoundRole==='sonologist') q=await pool.query(`SELECT * FROM ultrasound_cases WHERE status IN ('pending_review','changes_requested') ORDER BY created_at ASC`);
-  else if (req.ultrasoundRole==='sonographer') { args=[req.user.username]; q=await pool.query(`SELECT * FROM ultrasound_cases WHERE sonographer_username=$1 ORDER BY created_at DESC`,args); }
-  else q=await pool.query(`SELECT * FROM ultrasound_cases ORDER BY created_at DESC`);
-  res.json({role:req.ultrasoundRole,cases:q.rows.map(ultrasoundCaseRow)});
-});
-app.post('/api/ultrasound/cases', auth, ultrasoundAccess, async (req,res) => {
-  if (req.ultrasoundRole!=='sonographer') return res.status(403).json({error:'Only the assigned Sonographer can submit cases.'});
-  const patientName=String(req.body?.patientName||'').trim(), labNumber=String(req.body?.labNumber||'').trim();
-  const report=req.body?.report, images=Array.isArray(req.body?.images)?req.body.images:(req.body?.image?[req.body.image]:[]), image=images[0], note=String(req.body?.note||'').trim();
-  const reportTypes=['application/pdf','image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/vnd.ms-excel','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','text/plain'];
-  const imageTypes=['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp'];
-  if (!patientName || !labNumber) return res.status(400).json({error:'Patient name and lab number are required.'});
-  if (!ultrasoundFileOk(report,reportTypes)) return res.status(400).json({error:'Upload a valid report PDF or image file (max 15 MB).'});
-  if (!images.length || images.length>20 || images.some(f=>!ultrasoundFileOk(f,imageTypes))) return res.status(400).json({error:'Upload 1–20 valid ultrasound images (max 20 MB each).'});
-  const sonologistUsername = req.ultrasoundAssignments.sonologistUsername || (DB.users||[]).find(u=>u.role==='ultrasound'&&u.ultrasoundRole==='sonologist'&&u.active!==false)?.username || '';
-  if (!sonologistUsername) return res.status(400).json({error:'No active Sonologist account exists. Ask Admin to create one first.'});
-  const decode=f=>Buffer.from(f.data.replace(/^data:[^,]*;base64,/,''),'base64');
-  const id='us_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,9);
-  await ensureUltrasoundTables();
-  await pool.query(`INSERT INTO ultrasound_cases(id,patient_name,lab_number,sonographer_username,sonographer_name,sonologist_username,status,report_name,report_type,report_data,image_name,image_type,image_data,sonographer_note)
-    VALUES($1,$2,$3,$4,$5,$6,'pending_review',$7,$8,$9,$10,$11,$12,$13)`,[id,patientName,labNumber,req.user.username,req.user.name,sonologistUsername,String(report.name).slice(0,250),String(report.type||'application/octet-stream').toLowerCase(),decode(report),String(image.name).slice(0,250),String(image.type||'application/octet-stream').toLowerCase(),decode(image),note]);
-  for (const f of images.slice(1)) await pool.query('INSERT INTO ultrasound_case_attachments(id,case_id,file_name,file_type,file_data) VALUES($1,$2,$3,$4,$5)',['usa_'+crypto.randomUUID(),id,String(f.name).slice(0,250),String(f.type||'application/octet-stream').toLowerCase(),decode(f)]);
-  res.json({ok:true,id});
-});
-app.get('/api/ultrasound/cases/:id', auth, ultrasoundAccess, async (req,res) => {
-  await ensureUltrasoundTables();
-  const r=await pool.query('SELECT * FROM ultrasound_cases WHERE id=$1',[req.params.id]);
-  if(!r.rows[0]) return res.status(404).json({error:'Ultrasound case not found.'});
-  const c=r.rows[0];
-  if(req.ultrasoundRole==='sonographer'&&c.sonographer_username!==req.user.username) return res.status(403).json({error:'This case is not assigned to your account.'});
-  if(req.ultrasoundRole==='sonologist'&&c.sonologist_username!==req.user.username) return res.status(403).json({error:'This case is not assigned to your account.'});
-  const extras=await pool.query('SELECT id,file_name,file_type,file_data FROM ultrasound_case_attachments WHERE case_id=$1 ORDER BY created_at,id',[c.id]);
-  const image={name:c.image_name,type:c.image_type,data:'data:'+c.image_type+';base64,'+Buffer.from(c.image_data).toString('base64')};
-  const images=[image,...extras.rows.map(x=>({id:x.id,name:x.file_name,type:x.file_type,data:'data:'+x.file_type+';base64,'+Buffer.from(x.file_data).toString('base64')}))];
-  res.json({case:ultrasoundCaseRow(c),report:{name:c.report_name,type:c.report_type,data:'data:'+c.report_type+';base64,'+Buffer.from(c.report_data).toString('base64')},image,images});
-});
-app.post('/api/ultrasound/cases/:id/review', auth, ultrasoundAccess, async (req,res) => {
-  if(req.ultrasoundRole!=='sonologist') return res.status(403).json({error:'Only the assigned Sonologist can review and sign off cases.'});
-  const action=String(req.body?.action||''), comments=String(req.body?.comments||'').trim();
-  if(!['approve','changes'].includes(action)) return res.status(400).json({error:'Choose approve or request changes.'});
-  if(action==='changes'&&!comments) return res.status(400).json({error:'Enter comments describing the required changes.'});
-  await ensureUltrasoundTables();
-  const status=action==='approve'?'reviewed':'changes_requested';
-  const r=await pool.query(`UPDATE ultrasound_cases SET status=$1,review_comments=$2,updated_at=now(),reviewed_at=CASE WHEN $1='reviewed' THEN now() ELSE NULL END,signed_by=CASE WHEN $1='reviewed' THEN $3 ELSE NULL END,signed_by_name=CASE WHEN $1='reviewed' THEN $4 ELSE NULL END WHERE id=$5 AND sonologist_username=$3 AND status IN ('pending_review','changes_requested') RETURNING id`,[status,comments,req.user.username,req.user.name,req.params.id]);
-  if(!r.rowCount) return res.status(404).json({error:'Pending review case not found.'});
-  res.json({ok:true,status});
-});
-app.post('/api/ultrasound/cases/:id/resubmit', auth, ultrasoundAccess, async (req,res) => {
-  if(req.ultrasoundRole!=='sonographer') return res.status(403).json({error:'Only the assigned Sonographer can resubmit cases.'});
-  const report=req.body?.report, images=Array.isArray(req.body?.images)?req.body.images:(req.body?.image?[req.body.image]:null);
-  const reportTypes=['application/pdf','image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/vnd.ms-excel','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','text/plain'];
-  const imageTypes=['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp'];
-  if(report&&!ultrasoundFileOk(report,reportTypes)) return res.status(400).json({error:'Choose a supported report file.'});
-  if(images&&(!images.length||images.length>20||images.some(f=>!ultrasoundFileOk(f,imageTypes)))) return res.status(400).json({error:'Choose 1–20 supported ultrasound images.'});
-  await ensureUltrasoundTables();
-  const current=await pool.query(`SELECT * FROM ultrasound_cases WHERE id=$1 AND sonographer_username=$2 AND status='changes_requested'`,[req.params.id,req.user.username]);
-  if(!current.rowCount) return res.status(404).json({error:'This case is not awaiting your revised files.'});
-  const c=current.rows[0], decode=f=>Buffer.from(f.data.replace(/^data:[^,]*;base64,/,''),'base64');
-  const extra=await pool.query('SELECT file_name,file_type,file_data FROM ultrasound_case_attachments WHERE case_id=$1 ORDER BY created_at,id',[c.id]);
-  await pool.query(`INSERT INTO ultrasound_case_versions(case_id,patient_name,lab_number,report_name,report_type,report_data,image_name,image_type,image_data,extra_images,changed_by,change_note)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12)`,
-    [c.id,c.patient_name,c.lab_number,c.report_name,c.report_type,c.report_data,c.image_name,c.image_type,c.image_data,JSON.stringify(extra.rows.map(x=>({name:x.file_name,type:x.file_type,data:Buffer.from(x.file_data).toString('base64')}))),req.user.username,'Resubmission after reviewer requested changes']);
-  const rfile=report||null, firstImage=images?images[0]:null;
-  await pool.query(`UPDATE ultrasound_cases SET
-    report_name=COALESCE($1,report_name),report_type=COALESCE($2,report_type),report_data=COALESCE($3,report_data),
-    image_name=COALESCE($4,image_name),image_type=COALESCE($5,image_type),image_data=COALESCE($6,image_data),
-    status='pending_review',review_comments='',updated_at=now(),reviewed_at=NULL,signed_by=NULL,signed_by_name=NULL
-    WHERE id=$7`,[rfile?String(rfile.name).slice(0,250):null,rfile?String(rfile.type||'application/octet-stream').toLowerCase():null,rfile?decode(rfile):null,
-      firstImage?String(firstImage.name).slice(0,250):null,firstImage?String(firstImage.type||'application/octet-stream').toLowerCase():null,firstImage?decode(firstImage):null,c.id]);
-  if(images){await pool.query('DELETE FROM ultrasound_case_attachments WHERE case_id=$1',[c.id]);for(const f of images.slice(1))await pool.query('INSERT INTO ultrasound_case_attachments(id,case_id,file_name,file_type,file_data) VALUES($1,$2,$3,$4,$5)', ['usa_'+crypto.randomUUID(),c.id,String(f.name).slice(0,250),String(f.type||'application/octet-stream').toLowerCase(),decode(f)]);}
-  res.json({ok:true});
-});
-
-// Sonographer may correct a submitted case while it is pending review; every change is versioned and re-queued.
-app.put('/api/ultrasound/cases/:id', auth, ultrasoundAccess, async (req,res) => {
-  if(req.ultrasoundRole!=='sonographer') return res.status(403).json({error:'Only the assigned Sonographer can edit a case.'});
-  await ensureUltrasoundTables();
-  const found=await pool.query(`SELECT * FROM ultrasound_cases WHERE id=$1 AND sonographer_username=$2 AND status IN ('pending_review','changes_requested')`,[req.params.id,req.user.username]);
-  if(!found.rowCount) return res.status(409).json({error:'Only your pending or changes-requested cases can be edited. Approved cases require an Admin correction process.'});
-  const c=found.rows[0], patientName=String(req.body?.patientName??c.patient_name).trim(), labNumber=String(req.body?.labNumber??c.lab_number).trim();
-  const report=req.body?.report||null, images=Array.isArray(req.body?.images)?req.body.images:null;
-  const reportTypes=['application/pdf','image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/vnd.ms-excel','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','text/plain'];
-  const imageTypes=['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif','image/tiff','image/bmp'];
-  if(!patientName||!labNumber) return res.status(400).json({error:'Patient name and lab number are required.'});
-  if(report&&!ultrasoundFileOk(report,reportTypes)) return res.status(400).json({error:'Choose a supported report file.'});
-  if(images&&(!images.length||images.length>20||images.some(f=>!ultrasoundFileOk(f,imageTypes)))) return res.status(400).json({error:'Choose 1–20 supported ultrasound images.'});
-  const extras=await pool.query('SELECT file_name,file_type,file_data FROM ultrasound_case_attachments WHERE case_id=$1 ORDER BY created_at,id',[c.id]);
-  const decode=f=>Buffer.from(f.data.replace(/^data:[^,]*;base64,/,''),'base64');
-  await pool.query(`INSERT INTO ultrasound_case_versions(case_id,patient_name,lab_number,report_name,report_type,report_data,image_name,image_type,image_data,extra_images,changed_by,change_note)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12)`,
-    [c.id,c.patient_name,c.lab_number,c.report_name,c.report_type,c.report_data,c.image_name,c.image_type,c.image_data,JSON.stringify(extras.rows.map(x=>({name:x.file_name,type:x.file_type,data:Buffer.from(x.file_data).toString('base64')}))),req.user.username,'User edited submitted case']);
-  const first=images?.[0]||null;
-  await pool.query(`UPDATE ultrasound_cases SET patient_name=$1,lab_number=$2,
-    report_name=COALESCE($3,report_name),report_type=COALESCE($4,report_type),report_data=COALESCE($5,report_data),
-    image_name=COALESCE($6,image_name),image_type=COALESCE($7,image_type),image_data=COALESCE($8,image_data),
-    status='pending_review',review_comments='',updated_at=now(),reviewed_at=NULL,signed_by=NULL,signed_by_name=NULL WHERE id=$9`,
-    [patientName,labNumber,report?String(report.name).slice(0,250):null,report?String(report.type||'application/octet-stream').toLowerCase():null,report?decode(report):null,
-     first?String(first.name).slice(0,250):null,first?String(first.type||'application/octet-stream').toLowerCase():null,first?decode(first):null,c.id]);
-  if(images){await pool.query('DELETE FROM ultrasound_case_attachments WHERE case_id=$1',[c.id]);for(const f of images.slice(1))await pool.query('INSERT INTO ultrasound_case_attachments(id,case_id,file_name,file_type,file_data) VALUES($1,$2,$3,$4,$5)', ['usa_'+crypto.randomUUID(),c.id,String(f.name).slice(0,250),String(f.type||'application/octet-stream').toLowerCase(),decode(f)]);}
-  res.json({ok:true,status:'pending_review'});
-});
-
-// Withdrawal is a soft status change; the case and attachments remain available in the audit/archive trail.
-app.post('/api/ultrasound/cases/:id/withdraw', auth, ultrasoundAccess, async (req,res) => {
-  if(req.ultrasoundRole!=='sonographer') return res.status(403).json({error:'Only the Sonographer can withdraw their case.'});
-  await ensureUltrasoundTables();
-  const r=await pool.query(`UPDATE ultrasound_cases SET status='withdrawn',updated_at=now() WHERE id=$1 AND sonographer_username=$2 AND status IN ('pending_review','changes_requested') RETURNING id`,[req.params.id,req.user.username]);
-  if(!r.rowCount) return res.status(409).json({error:'Only your pending or changes-requested cases can be withdrawn. Approved cases cannot be deleted.'});
-  res.json({ok:true,status:'withdrawn'});
-});
-
-// SPA fallback — serve the app for any non-API GET route
 app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found' });
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
