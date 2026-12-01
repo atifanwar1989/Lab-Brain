@@ -1,4 +1,7 @@
-# V96 — Ultrasound Module Retirement
+# V96 — Ultrasound Module Retirement (CEO Dashboard Navigation Restored)
+
+- Correction: Restored the CEO Dashboard navigation tab and its authorized view-loading route. The CEO Dashboard UI and data functions were present; the V96 navigation wiring had inadvertently omitted the entry point.
+- Ultrasound remains removed. No other module or data behavior is intentionally changed.
 
 - Permanently removed the Ultrasound screen, navigation entry, client-side workflow, and Ultrasound API routes.
 - Legacy Ultrasound-only accounts are blocked from logging in; their user records are left untouched to avoid rewriting shared `app_state` data.
