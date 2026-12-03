@@ -349,3 +349,11 @@ The Ultrasound module uses separate PostgreSQL tables (`ultrasound_settings` and
 ### Not yet included in this package
 
 The full HR Letters & Certificates module, one-time chronological Employee ID generation workflow, and full NMDC salary-slip branding/template with leave balances and complete payroll component capture still require implementation and verification. Ultrasound report access for Reviewers is intentionally not enabled until its branch-level data filtering can be verified. Do not treat those items as completed in this release.
+
+
+## V97 updates
+- Settings: location rename is persisted and new locations can be added.
+- Daily Revenue: category tabs are de-duplicated using normalized category names; selecting a category includes transactions linked to spelling/spacing variants.
+- Employee profiles: Date of Joining is persisted to profile and employee master with fallback preservation when blank submissions occur.
+- Former Employees: list is built from employee master, employee details, and profile records; profile saves preserve inactive status and inactive date.
+- No database reset, record deletion, or category/transaction ID rewrite is included.
