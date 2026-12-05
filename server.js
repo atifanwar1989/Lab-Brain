@@ -723,8 +723,11 @@ function ameenPaymentRows(from,to,username,locationId) {
   for (const rec of allAmeenBookings()) for (const p of (rec.payments||[])) {
     if (p.date<from || p.date>to) continue;
     if (username && username!=='all' && p.username!==username) continue;
-    if (locationId && locationId!=='all' && p.locationId!==locationId) continue;
-    rows.push({...p, ameenId:rec.id, bookingDate:rec.date, bookingAmount:rec.amount, bookingNote:rec.note||''});
+    // Older receipts may not contain their own locationId. In that case,
+    // the booking's location is the authoritative branch for filtering.
+    const paymentLocationId=p.locationId||rec.locationId||null;
+    if (locationId && locationId!=='all' && paymentLocationId!==locationId) continue;
+    rows.push({...p, locationId:paymentLocationId, ameenId:rec.id, bookingDate:rec.date, bookingAmount:rec.amount, bookingNote:rec.note||''});
   }
   return rows;
 }
@@ -1030,18 +1033,16 @@ function daySummary(date, username, locationId) {
   const online = Number((DB.onlineAmounts||{})[date+'::'+username] || 0);
   const manualRefund = Number((DB.manualRefunds||{})[date+'::'+username] || 0);
   const ameenBookings = allAmeenBookings().filter(r => r.date === date && r.username === username && (!locationId || r.locationId === locationId));
-  const ameenPending = ameenBookings.reduce((a,r)=>a+Math.max(0,Number(r.amount||0)-ameenPaidTotal(r)),0);
-  // Ameen receipts belong to the user who physically received the payment on this date,
-  // not to the user who originally booked the due.
-  const ameenReceived = allAmeenBookings().reduce((sum,r)=>sum+(r.payments||[]).filter(p=>p.date===date&&p.username===username&&(!locationId||p.locationId===locationId)).reduce((a,p)=>a+Number(p.amount||0),0),0);
-  // If the same user both books the Ameen due and receives its payment on the same date,
-  // show both the pending deduction and received addition in the ledger, but neutralize
-  // that same-shift in/out from Expected Cash. A payment received by a different user
-  // remains a genuine cash addition for the receiving user's counter.
-  const sameUserSameDayReceived = ameenBookings.reduce((sum,r)=>sum+(r.payments||[])
-    .filter(p=>p.date===date&&p.username===r.username&&(!locationId||p.locationId===locationId))
+  // The booking-date statement must retain the FULL original due deduction,
+  // even after another user receives payment on a later date. Outstanding balance
+  // (ameenPending(rec)) is used only by the live ledger, not historical cash statements.
+  const ameenPending = ameenBookings.reduce((a,r)=>a+Number(r.amount||0),0);
+  // Receipts belong to the user who physically received them on this date.
+  // Legacy payments without locationId inherit the booking's location.
+  const ameenReceived = allAmeenBookings().reduce((sum,r)=>sum+(r.payments||[])
+    .filter(p=>p.date===date&&p.username===username&&(!locationId||(p.locationId||r.locationId)===locationId))
     .reduce((a,p)=>a+Number(p.amount||0),0),0);
-  return { income, expense, online, manualRefund, ameenPending, ameenReceived, sameUserSameDayReceived, calculated: income - online - manualRefund - expense - ameenPending + ameenReceived - sameUserSameDayReceived };
+  return { income, expense, online, manualRefund, ameenPending, ameenReceived, calculated: income - online - manualRefund - expense - ameenPending + ameenReceived };
 }
 app.get('/api/handover', auth, (req, res) => {
   const date = req.query.date;

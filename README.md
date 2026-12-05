@@ -1,3 +1,12 @@
+# V98 — Ameen Due / Receipt Statement Calculation Fix
+
+- Daily cash statements deduct the original Ameen booking amount on the booking date, even when the due is paid later.
+- Ameen receipts are credited only to the receiving user's statement on the actual receipt date.
+- Same-day booking and receipt are both reflected (deduction plus receipt); no extra neutralizing subtraction is applied.
+- Legacy receipt records without a stored `locationId` use the linked booking's location for branch filtering, so receipts remain visible in the correct daily entries and summary.
+- The Special Ledger continues to calculate the outstanding balance from total due minus receipts.
+- No database schema changes, data migrations, record deletions, or database resets. Only Ameen statement calculations and receipt visibility were changed.
+
 # V96 — Ultrasound Module Retirement (CEO Dashboard Navigation Restored)
 
 - Correction: Restored the CEO Dashboard navigation tab and its authorized view-loading route. The CEO Dashboard UI and data functions were present; the V96 navigation wiring had inadvertently omitted the entry point.
